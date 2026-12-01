@@ -2,7 +2,7 @@
 ### A Comprehensive Technical Architecture, Deployment & Hardening Field Guide
 
 **Author:** Odunuga Fatai Olayinka  
-**Date:** October – November 2026  
+**Date:** October – December 2026  
 **Environment:** Windows Server 2025 Standard, Windows 11 Enterprise, pfSense Community Edition 2.7.2, Active Directory Domain Services (AD DS)  
 **Project Status:** Production-Validated Lab  
 
@@ -58,7 +58,13 @@
    - [Section 1: Inspecting the Untrusted Certificate State](#section-1-inspecting-the-untrusted-certificate-state)
    - [Section 2: Deploying the Root CA via the Certificate Import Wizard](#section-2-deploying-the-root-ca-via-the-certificate-import-wizard)
    - [Section 3: Enterprise Automated Certificate Distribution](#section-3-enterprise-automated-certificate-distribution)
-10. [Chapter 8: Comprehensive Troubleshooting Field Guide & Enterprise Takeaways](#10-chapter-8-comprehensive-troubleshooting-field-guide--enterprise-takeaways)
+10. [Chapter 8: CLI Identity Lifecycle Automation & Least-Privilege RADIUS Governance](#10-chapter-8-cli-identity-lifecycle-automation--least-privilege-radius-governance)
+    - [Section 1: Baseline Audit & Declarative Source of Truth (`users.csv`)](#section-1-baseline-audit--declarative-source-of-truth-userscsv)
+    - [Section 2: Idempotent AGDLP Provisioning via PowerShell (`Sync-ADUsers.ps1`)](#section-2-idempotent-agdlp-provisioning-via-powershell-sync-adusersps1)
+    - [Section 3: Tightening NPS `VPN-Allow` via CLI (Bypassing Hung `nps.msc`)](#section-3-tightening-nps-vpn-allow-via-cli-bypassing-hung-npsm-sc)
+    - [Section 4: Validating Least-Privilege Enforcement on pfSense](#section-4-validating-least-privilege-enforcement-on-pfsense)
+    - [Section 5: Automated CLI Offboarding & Instant Revocation (`Disable-LabUser.ps1`)](#section-5-automated-cli-offboarding--instant-revocation-disable-labuserps1)
+11. [Chapter 9: Comprehensive Troubleshooting Field Guide & Enterprise Takeaways](#11-chapter-9-comprehensive-troubleshooting-field-guide--enterprise-takeaways)
     - [Section 1: The Unified 4-Layer Diagnostic Methodology](#section-1-the-unified-4-layer-diagnostic-methodology)
     - [Section 2: Master Diagnostic & Failure Resolution Matrix](#section-2-master-diagnostic--failure-resolution-matrix)
     - [Section 3: Enterprise Hardening & Architectural Next Steps](#section-3-enterprise-hardening--architectural-next-steps)
@@ -599,7 +605,116 @@ Finalizing import:
 
 ---
 
-## 10. Chapter 8: Comprehensive Troubleshooting Field Guide & Enterprise Takeaways
+## 10. Chapter 8: CLI Identity Lifecycle Automation & Least-Privilege RADIUS Governance
+
+Manual user creation in Active Directory Users and Computers (`dsa.msc`) introduces human error, inconsistent OU placement, and orphaned group permissions. Furthermore, the initial NPS `VPN-Allow` policy granted remote access to all `LAB\Domain Users`, violating the principle of least privilege.
+
+Chapter 8 introduces **declarative PowerShell identity lifecycle automation** (`scripts/users.csv`, `scripts/Sync-ADUsers.ps1`, `scripts/Disable-LabUser.ps1`) integrated directly with **Windows NPS RADIUS access control**.
+
+### Section 1: Baseline Audit & Declarative Source of Truth (`users.csv`)
+Before running automation, the existing directory state is audited on **DC01** using `Get-ADUser`, confirming baseline accounts (`Administrator`, `Suarez`, `Huzzy`, `Ayo`) alongside RDP firewall readiness:
+
+```powershell
+Get-ADUser -Filter * | Select-Object Name, SamAccountName, Enabled
+```
+
+![Figure 84: Pre-Automation Active Directory User Baseline](./images/image84.png)  
+*Figure 84: Pre-Automation User Baseline — Auditing existing domain accounts in lab.local prior to CLI provisioning.*
+
+A declarative HR-style input file (`scripts/users.csv`) defines target users, departments, titles, and explicit VPN authorization:
+
+```csv
+FirstName,LastName,SamAccountName,Department,Title,VPNAllowed
+Tariq,Bello,tbello,Accounting,Financial Analyst,True
+Nadia,Okafor,nokafor,Banking,Operations Specialist,False
+Kofi,Mensah,kmensah,IT,Systems Engineer,True
+```
+
+### Section 2: Idempotent AGDLP Provisioning via PowerShell (`Sync-ADUsers.ps1`)
+`Sync-ADUsers.ps1` is engineered to be **idempotent**: it verifies whether each structural OU (`Departments`, `Groups`, `Disabled_Users`), Global Group (`GG_<Department>`), Domain Local Group (`DL_<Department>Modifier`), and user account already exists before creating or updating them. It reuses existing Chapter 2 groups (`GG_Accounting`, `DL_AccountingModifier`, `GG_Banking`) without throwing duplicate errors while creating missing structures (`DL_BankingModifier`, `GG_IT`, `DL_ITModifier`, and `GG_VPN_Users`).
+
+```powershell
+cd C:\AD-Automation\scripts
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\Sync-ADUsers.ps1
+```
+
+![Figure 85: Idempotent PowerShell User & AGDLP Provisioning](./images/image85.png)  
+*Figure 85: Idempotent Provisioning Execution — Sync-ADUsers.ps1 reusing existing groups, building missing OUs/AGDLP chains, and printing the summary table.*
+
+Refreshing Active Directory Users and Computers (`dsa.msc`) confirms the newly created `Departments` hierarchy (`Accounting`, `Banking`, `IT`), `Disabled_Users` staging OU, and provisioned account `Tariq Bello`:
+
+![Figure 86: Active Directory OU Structure Post-Provisioning](./images/image86.png)  
+*Figure 86: AD DS Verification — Newly provisioned Departments sub-OUs, Disabled_Users OU, and Tariq Bello account.*
+
+### Section 3: Tightening NPS `VPN-Allow` via CLI (Bypassing Hung `nps.msc`)
+When opening the `nps.msc` MMC snap-in on Windows Server 2025, the console hung on the `Expand` progress bar. Rather than remaining blocked by MMC UI stalls, NPS inspection and modification were executed **100% natively via CLI**:
+
+1. Cleared initial password-change flags on test accounts (`kmensah`, `nokafor`) so MS-CHAP-v2 RADIUS testing could proceed directly without an interactive Windows logon prompt.
+2. Inspected active policies via `netsh nps show np`, identifying that `VPN-Allow` `Condition0` matched SID `S-1-5-21-4256755433-3607678560-410183003-513` (**Domain Users**).
+3. Exported the live NPS configuration (`Export-NpsConfiguration`) as a safe backup and retrieved the exact SID for **`GG_VPN_Users`** (`S-1-5-21-4256755433-3607678560-410183003-1116`).
+
+```powershell
+Stop-Process -Name mmc -Force -ErrorAction SilentlyContinue
+Export-NpsConfiguration -Path "C:\AD-Automation\nps-backup.xml"
+$oldSid = "S-1-5-21-4256755433-3607678560-410183003-513"
+$vpnSid = (Get-ADGroup -Identity "GG_VPN_Users").SID.Value
+Select-String -Path "C:\AD-Automation\nps-backup.xml" -Pattern $oldSid
+```
+
+![Figure 87: NPS XML Backup & SID Resolution](./images/image87.png)  
+*Figure 87: NPS XML Audit — Locating Domain Users SID (-513) in VPN_Allow and resolving GG_VPN_Users SID (-1116).*
+
+The SID was swapped cleanly inside a validated XML document, imported via `Import-NpsConfiguration`, and applied by restarting the `IAS` service:
+
+```powershell
+$xmlText = Get-Content -Path "C:\AD-Automation\nps-backup.xml" -Raw
+[xml]$doc = $xmlText.Replace($oldSid, $vpnSid)
+$doc.Save("C:\AD-Automation\nps-updated.xml")
+Import-NpsConfiguration -Path "C:\AD-Automation\nps-updated.xml"
+Restart-Service IAS -Force
+netsh nps show np
+```
+
+![Figure 88: CLI Update of NPS VPN-Allow Policy](./images/image88.png)  
+*Figure 88: CLI Policy Hardening — netsh nps show np confirming VPN-Allow Condition0 updated to GG_VPN_Users (-1116).*
+
+### Section 4: Validating Least-Privilege Enforcement on pfSense
+Testing both accounts from **FW-HQ (`Diagnostics > Authentication` -> `AD-DC-RADIUS`)** proves that RADIUS authorization now strictly follows `GG_VPN_Users` membership:
+
+- **Authorized User (`kmensah`, `VPNAllowed = True`):** Authentication succeeds immediately.
+
+![Figure 89: pfSense RADIUS Test Passing for Authorized User](./images/image89.png)  
+*Figure 89: Authorized User Success — kmensah passes AD-DC-RADIUS authentication via GG_VPN_Users membership.*
+
+- **Unauthorized User (`nokafor`, `VPNAllowed = False`):** Authentication fails despite having an active AD account and valid password, proving least-privilege enforcement.
+
+![Figure 90: pfSense RADIUS Test Rejected for Unauthorized User](./images/image90.png)  
+*Figure 90: Least-Privilege Enforcement — nokafor is rejected by NPS because she is excluded from GG_VPN_Users.*
+
+### Section 5: Automated CLI Offboarding & Instant Revocation (`Disable-LabUser.ps1`)
+Secure identity lifecycle management requires deterministic offboarding. Running `Disable-LabUser.ps1 -Username "kmensah"` strips all non-primary security group memberships (`GG_VPN_Users`, `GG_IT`), disables the AD account, stamps a timestamped offboarding description, and relocates the object to `OU=Disabled_Users`:
+
+```powershell
+.\Disable-LabUser.ps1 -Username "kmensah"
+```
+
+![Figure 91: CLI User Offboarding Execution](./images/image91.png)  
+*Figure 91: Automated Offboarding — Removing kmensah from GG_VPN_Users and GG_IT, disabling account, and moving to OU=Disabled_Users.*
+
+Inspecting `OU=Disabled_Users` in `dsa.msc` confirms the disabled account icon and audit description (`Offboarded via CLI on 2026-12-01 ...`):
+
+![Figure 92: Disabled Account in OU=Disabled_Users](./images/image92.png)  
+*Figure 92: Offboarding Verification in AD DS — Kofi Mensah disabled and archived in OU=Disabled_Users with timestamped description.*
+
+Re-testing `kmensah` on pfSense **Diagnostics > Authentication** confirms immediate, zero-lag access revocation across the perimeter firewall:
+
+![Figure 93: Instant Perimeter VPN Revocation Proof](./images/image93.png)  
+*Figure 93: Instant Revocation Proof — Previously authorized user kmensah is immediately rejected by AD-DC-RADIUS post-offboarding.*
+
+---
+
+## 11. Chapter 9: Comprehensive Troubleshooting Field Guide & Enterprise Takeaways
 
 ### Section 1: The Unified 4-Layer Diagnostic Methodology
 1. **Layer 1: Socket / Transport:** `Test-NetConnection -Port <X>`, `ping`, `tracert`
@@ -618,6 +733,8 @@ Finalizing import:
 | **Tailscale CLI reports 'invalid key: API key does not exist'.** | Tailscale node initialized without authentication authkey or pending browser login. | Run `tailscale up --advertise-routes=192.168.10.0/24`, complete interactive browser authentication, and approve route in Tailscale Admin Console. |
 | **GPO Wallpaper displays blank / black background.** | GPO configured with local path (`C:\Wallpaper\Team.jpg`) which does not exist on client C: drives. | Store image in a shared folder (`\DC01\Wallpaper\Team.jpg`) with Authenticated Users (Read). Update GPO path to UNC format. |
 | **Edge browser URL Allowlist blocks internal pages.** | `URLBlocklist = *` aggressively catches internal browser schemes. | Add `edge://*` and `chrome://*` explicitly to the `URLAllowlist` policy. |
+| **`nps.msc` MMC snap-in freezes on `Expand` progress bar.** | MMC UI stalls querying DCOM/AD when expanding `NPS (Local)`, even though the `IAS` service is healthy. | Kill hung `mmc.exe`, run `netsh nps show np` to inspect policies, export XML via `Export-NpsConfiguration`, update SIDs cleanly, and apply via `Import-NpsConfiguration` + `Restart-Service IAS -Force`. |
+| **New AD user fails RADIUS / MS-CHAP-v2 test despite correct password.** | Account created with `-ChangePasswordAtLogon $true`; RADIUS cannot present a Windows password-change prompt. | Have the user set their password on a domain logon first, or clear the flag for test accounts (`Set-ADUser -Identity <user> -ChangePasswordAtLogon $false`). |
 
 ### Section 3: Enterprise Hardening & Architectural Next Steps
 1. **Dedicated Messaging:** Transition from hMailServer to Microsoft 365 / Exchange Online with Entra Connect.

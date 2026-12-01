@@ -1,0 +1,4 @@
+FirstName,LastName,SamAccountName,Department,Title,VPNAllowed
+Tariq,Bello,tbello,Accounting,Financial Analyst,True
+Nadia,Okafor,nokafor,Banking,Operations Specialist,False
+Kofi,Mensah,kmensah,IT,Systems Engineer,True

@@ -7,6 +7,7 @@
 [![IPsec IKEv2](https://img.shields.io/badge/VPN-IPsec%20IKEv2%20%28EAP--RADIUS%29-red?style=flat)](https://docs.netgate.com/pfsense/en/latest/vpn/ipsec/index.html)
 [![Tailscale ZTNA](https://img.shields.io/badge/Zero--Trust-Tailscale%20WireGuard-0052CC?style=flat&logo=tailscale)](https://tailscale.com/)
 [![PKI](https://img.shields.io/badge/Security-X.509%20Internal%20PKI-green?style=flat)](https://docs.netgate.com/pfsense/en/latest/certificates/index.html)
+[![PowerShell](https://img.shields.io/badge/Automation-PowerShell%20AD%20Lifecycle-5391FE?style=flat&logo=powershell)](./scripts/)
 [![Lab Status](https://img.shields.io/badge/Lab%20Status-Production--Validated-brightgreen?style=flat)](#)
 
 A comprehensive, production-validated enterprise systems and network engineering lab. This project documents the complete lifecycle—design, deployment, failure diagnosis, security hardening, and remote access integration—of a multi-site enterprise infrastructure spanning **Windows Server 2025 Active Directory Domain Services (AD DS)**, **pfSense stateful firewalls**, **centralized RADIUS/NPS authentication**, **enterprise IKEv2 IPsec VPN**, and **Zero-Trust Tailscale mesh overlay routing**.
@@ -96,8 +97,8 @@ A comprehensive, production-validated enterprise systems and network engineering
 - **Zero Local Users on Perimeter Gateways:** Offloaded all VPN and administrative authentication from pfSense to Active Directory Domain Services.
 - **Network Policy Server (NPS) Deployment:** Installed and authorized NPS in the Active Directory domain root.
 - **RADIUS Client Configuration:** Registered `pfSense-HQ` (`192.168.10.1`) with a dedicated cryptographic shared secret (`Pass123`).
-- **Network Policy Hardening (`VPN-Allow`):** Restricted authentication strictly to **MS-CHAP-v2** for `LAB\Domain Users`, eliminating vulnerable legacy authentication protocols (PAP/SPAP/CHAP).
-- **Diagnostic AAA Verification:** Validated end-to-end credential verification directly from pfSense `Diagnostics > Authentication`.
+- **Network Policy Hardening (`VPN-Allow`):** Restricted authentication strictly to **MS-CHAP-v2** and tightened authorization via CLI (`Export-NpsConfiguration` / `Import-NpsConfiguration` / `netsh nps`) from `LAB\Domain Users` to **`LAB\GG_VPN_Users`**, eliminating blanket domain-wide VPN access and insecure legacy ciphers (PAP/SPAP/CHAP).
+- **Diagnostic AAA Verification:** Validated end-to-end credential enforcement directly from pfSense `Diagnostics > Authentication` (authorized user passes, unauthorized user rejected).
 
 ### 4. Enterprise IKEv2 IPsec Mobile Client VPN
 - **Internal Public Key Infrastructure (PKI):** Built an internal Certificate Authority (`Lab-CA`, RSA 2048-bit, SHA256) valid through 2036.
@@ -116,6 +117,11 @@ A comprehensive, production-validated enterprise systems and network engineering
 ### 6. Endpoint Trust Store Management
 - Deployed and anchored `Lab-CA.crt` into the Windows **Trusted Root Certification Authorities** certificate store, eliminating cryptographic trust warnings and establishing mutual authentication anchors.
 
+### 7. CLI Identity Lifecycle Automation (`scripts/`)
+- **Declarative Provisioning (`users.csv` + `Sync-ADUsers.ps1`):** Idempotent PowerShell automation that builds structural OUs (`Departments`, `Groups`, `Disabled_Users`), enforces **AGDLP** group nesting (`GG_<Dept>` -> `DL_<Dept>Modifier`), creates/updates AD accounts, and governs `GG_VPN_Users` membership.
+- **Automated Offboarding (`Disable-LabUser.ps1`):** Strips all non-primary security group memberships (immediately revoking file shares and perimeter VPN), disables the AD account, stamps an offboarding timestamp, and moves the object to `OU=Disabled_Users`.
+- **Verified Instant Perimeter Revocation:** Proven live on `FW-HQ`—offboarding an active user (`kmensah`) via CLI causes pfSense `AD-DC-RADIUS` authentication to fail immediately.
+
 ---
 
 ## Field Troubleshooting & Engineering Gotchas
@@ -128,12 +134,14 @@ A comprehensive, production-validated enterprise systems and network engineering
 | **GPO Wallpaper displays blank / black background.** | **Local vs UNC Path Trap:** Referencing `C:\Wallpaper\Team.jpg` in GPO works on the DC where the file exists, but fails on client machines where `C:\Wallpaper` does not exist. | Store the image in a shared network folder (`\\DC01\Wallpaper\Team.jpg`) accessible by `Authenticated Users (Read)` and specify the UNC path in the GPO. |
 | **Tailscale CLI reports 'invalid key: API key does not exist'.** | Node initialized on CLI without prior authentication token. | Run `tailscale up --advertise-routes=192.168.10.0/24`, open the printed URL in a browser to authenticate via SSO, and approve the subnet route in the Tailscale Admin Console. |
 | **Edge browser URL Allowlist blocks internal pages.** | `URLBlocklist = *` blocks internal browser schemes (`edge://*`). | Explicitly append `edge://*` and `chrome://*` to the `URLAllowlist` policy. |
+| **`nps.msc` MMC snap-in freezes on `Expand` progress bar.** | **MMC UI Stall:** The `nps.msc` GUI hangs querying DCOM/AD on Windows Server 2025 while the underlying `IAS` service remains healthy. | Terminate stuck `mmc.exe`, inspect policies via `netsh nps show np`, export config with `Export-NpsConfiguration`, swap group SIDs cleanly in XML, and apply via `Import-NpsConfiguration` + `Restart-Service IAS -Force`. |
+| **Newly scripted AD user fails RADIUS / MS-CHAP-v2 test.** | **Pending Password Change Flag:** Accounts created with `-ChangePasswordAtLogon $true` are rejected by RADIUS because MS-CHAP-v2 cannot present an interactive password-change prompt. | Require an initial domain workstation logon first, or clear the flag for lab service/test accounts (`Set-ADUser -Identity <user> -ChangePasswordAtLogon $false`). |
 
 ---
 
 ## Verification & Testing Gallery
 
-The project includes **83 verified screenshots** capturing every configuration step and diagnostic test:
+The project includes **93 verified screenshots** capturing every configuration step and diagnostic test:
 
 ```
 images/
@@ -142,7 +150,8 @@ images/
 |-- image32.png - image42.png : Windows Server NPS Installation, AD Registration, RADIUS Client & Policy, Auth Test
 |-- image43.png - image65.png : Internal PKI (Lab-CA), VPN Server Cert with SAN, IPsec Mobile Clients, Phase 1 & 2, Firewall Rules
 |-- image66.png - image79.png : pfSense Tailscale Installation, Subnet Routing, Admin Route Approval, Port 3389 Verification, RDP
-`-- image80.png - image83.png : Windows Client Root CA Certificate Import Wizard & Trust Store Verification
+|-- image80.png - image83.png : Windows Client Root CA Certificate Import Wizard & Trust Store Verification
+`-- image84.png - image93.png : CLI Identity Automation (Sync-ADUsers & Disable-LabUser), NPS CLI Hardening & Revocation Proof
 ```
 
 ### Key Verification Commands
@@ -150,12 +159,18 @@ images/
 # Verify DC static IP configuration
 Get-NetIPAddress -AddressFamily IPv4 | Where-Object {$_.PrefixOrigin -eq "Manual"}
 
+# Provision AD OUs, AGDLP groups, users & VPN access from declarative CSV
+.\scripts\Sync-ADUsers.ps1
+
+# Offboard a user and immediately revoke share + RADIUS VPN access
+.\scripts\Disable-LabUser.ps1 -Username "kmensah"
+
+# Inspect NPS network policies and group SIDs via CLI
+netsh nps show np
+
 # Test socket reachability to mail and RDP ports
 Test-NetConnection -ComputerName 192.168.10.10 -Port 25
 Test-NetConnection -ComputerName 192.168.10.10 -Port 3389
-
-# Test cross-subnet routing over Tailscale mesh overlay
-Test-NetConnection -ComputerName 192.168.10.10 -Port 3389  # Run from external Tailscale client
 
 # Validate Active Directory Group Policy application
 gpresult /r /scope computer
@@ -166,9 +181,10 @@ gpresult /r /scope user
 
 ## Repository Documentation Assets
 
-- **[Active Directory Project.docx](./Active%20Directory%20Project.docx):** The master, publication-grade technical report (7.9 MB, 410 paragraphs, 15 tables) with all 83 high-resolution screenshots embedded with figure numbers and detailed engineering narratives.
+- **[Active Directory Project.docx](./Active%20Directory%20Project.docx):** The master, publication-grade technical report with all 93 high-resolution screenshots embedded with figure numbers and detailed engineering narratives.
 - **[Active_Directory_Enterprise_Lab_Documentation.md](./Active_Directory_Enterprise_Lab_Documentation.md):** Complete, self-contained Markdown documentation companion.
-- **[images/](./images/):** Directory containing all 83 project screenshot artifacts.
+- **[scripts/](./scripts/):** PowerShell identity lifecycle automation suite (`Sync-ADUsers.ps1`, `Disable-LabUser.ps1`, `users.csv`).
+- **[images/](./images/):** Directory containing all 93 project screenshot artifacts.
 
 ---
 
@@ -185,4 +201,4 @@ gpresult /r /scope user
 
 **Odunuga Fatai Olayinka**  
 *IT Systems & Network Engineering Lab Portfolio*  
-*October – November 2026*
+*October – December 2026*
