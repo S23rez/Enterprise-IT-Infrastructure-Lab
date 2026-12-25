@@ -64,7 +64,13 @@
     - [Section 3: Tightening NPS `VPN-Allow` via CLI (Bypassing Hung `nps.msc`)](#section-3-tightening-nps-vpn-allow-via-cli-bypassing-hung-npsm-sc)
     - [Section 4: Validating Least-Privilege Enforcement on pfSense](#section-4-validating-least-privilege-enforcement-on-pfsense)
     - [Section 5: Automated CLI Offboarding & Instant Revocation (`Disable-LabUser.ps1`)](#section-5-automated-cli-offboarding--instant-revocation-disable-labuserps1)
-11. [Chapter 9: Comprehensive Troubleshooting Field Guide & Enterprise Takeaways](#11-chapter-9-comprehensive-troubleshooting-field-guide--enterprise-takeaways)
+11. [Chapter 9: Centralized Windows Server DHCP, Dynamic DNS & Reservations](#11-chapter-9-centralized-windows-server-dhcp-dynamic-dns--reservations)
+    - [Section 1: Decommissioning pfSense LAN DHCP (Preventing Dual-DHCP Conflicts)](#section-1-decommissioning-pfsense-lan-dhcp-preventing-dual-dhcp-conflicts)
+    - [Section 2: Installing & Authorizing Windows DHCP Server in Active Directory](#section-2-installing--authorizing-windows-dhcp-server-in-active-directory)
+    - [Section 3: Manual Scope Provisioning (`HQ-LAN`: `192.168.10.100–200/24`)](#section-3-manual-scope-provisioning-hq-lan-1921681010020024)
+    - [Section 4: Client Lease Validation, Dynamic DNS (DDNS) & MAC Reservation](#section-4-client-lease-validation-dynamic-dns-ddns--mac-reservation)
+    - [Section 5: Troubleshooting FW-HQ WAN Lease Drops & Outbound NAT Reloads](#section-5-troubleshooting-fw-hq-wan-lease-drops--outbound-nat-reloads)
+12. [Chapter 10: Comprehensive Troubleshooting Field Guide & Enterprise Takeaways](#12-chapter-10-comprehensive-troubleshooting-field-guide--enterprise-takeaways)
     - [Section 1: The Unified 4-Layer Diagnostic Methodology](#section-1-the-unified-4-layer-diagnostic-methodology)
     - [Section 2: Master Diagnostic & Failure Resolution Matrix](#section-2-master-diagnostic--failure-resolution-matrix)
     - [Section 3: Enterprise Hardening & Architectural Next Steps](#section-3-enterprise-hardening--architectural-next-steps)
@@ -714,7 +720,80 @@ Re-testing `kmensah` on pfSense **Diagnostics > Authentication** confirms immedi
 
 ---
 
-## 11. Chapter 9: Comprehensive Troubleshooting Field Guide & Enterprise Takeaways
+## 11. Chapter 9: Centralized Windows Server DHCP, Dynamic DNS & Reservations
+
+In an enterprise Active Directory environment, static IP addressing is reserved strictly for core infrastructure (`FW-HQ`, `DC01`, servers, and network appliances). Workstations (`PC01`) should obtain addresses dynamically from an **AD-authorized Windows DHCP Server** so that IP configuration, default gateway, AD DNS pointers, and Dynamic DNS (DDNS) record updates stay centrally governed.
+
+### Section 1: Decommissioning pfSense LAN DHCP (Preventing Dual-DHCP Conflicts)
+Running two DHCP servers on the same broadcast domain (`192.168.10.0/24`) causes clients to race between servers—potentially receiving `FW-HQ` (`192.168.10.1`) instead of `DC01` (`192.168.10.10`) as their DNS server, which silently breaks Active Directory authentication. On `FW-HQ`, **Services > DHCP Server > LAN** was verified and **Enable DHCP server on LAN interface** was confirmed disabled:
+
+![Figure 94: Disabling pfSense LAN DHCP Server](./images/image94.png)  
+*Figure 94: Preventing Rogue/Dual DHCP — Confirming pfSense LAN DHCP is disabled before enabling Windows DHCP on DC01.*
+
+### Section 2: Installing & Authorizing Windows DHCP Server in Active Directory
+Using Server Manager (**Manage > Add Roles and Features**), the **DHCP Server** role and RSAT tools were installed on `DC.lab.local`. Upon completion, the **DHCP Post-Install configuration wizard** was executed using `LAB\Administrator` credentials to create the `DHCP Administrators` / `DHCP Users` security groups and **authorize** `DC.lab.local` in Active Directory:
+
+![Figure 95: DHCP Post-Install Configuration Wizard Summary](./images/image95.png)  
+*Figure 95: AD DS Authorization — Security groups created and DHCP Server authorized in Active Directory, followed by a service restart in dhcpmgmt.msc.*
+
+*(Note: After restarting the DHCP Server service via `dhcpmgmt.msc > dc.lab.local > All Tasks > Restart`, the green checkmark on `IPv4` confirms active AD authorization.)*
+
+### Section 3: Manual Scope Provisioning (`HQ-LAN`: `192.168.10.100–200/24`)
+Inside `dhcpmgmt.msc`, a new IPv4 scope was manually built using the **New Scope Wizard**:
+- **Scope Name:** `HQ-LAN` (`Headquarters Workstation Subnet: 192.168.10.0/24`)
+- **Address Pool:** `192.168.10.100` – `192.168.10.200` (`/24`, `255.255.255.0`), leaving `.1–.99` free for static servers, firewalls, and future monitoring appliances.
+- **Lease Duration:** `8 days` (standard wired desktop policy).
+- **Scope Options:** Option `003 Router` (`192.168.10.1`), Option `015 DNS Domain Name` (`lab.local`), Option `006 DNS Servers` (`192.168.10.10`), and Scope Activated.
+
+![Figure 96: New Scope Wizard — Scope Name and Authorized IPv4](./images/image96.png)  
+*Figure 96: New Scope Initialization — Naming the HQ-LAN scope beneath the AD-authorized IPv4 node.*
+
+![Figure 97: New Scope Wizard — IP Address Pool Range](./images/image97.png)  
+*Figure 97: Scope Range Definition — Allocating 192.168.10.100–200/24 while reserving lower addresses for static infrastructure.*
+
+![Figure 98: New Scope Wizard — Default Gateway Option 003](./images/image98.png)  
+*Figure 98: Router Assignment — Pushing FW-HQ (192.168.10.1) as Option 003 Default Gateway.*
+
+![Figure 99: New Scope Wizard — Domain Name & DNS Server Options](./images/image99.png)  
+*Figure 99: AD DNS Injection — Configuring Parent Domain (lab.local) and DNS Server (192.168.10.10).*
+
+![Figure 100: Active Scope Options Verification](./images/image100.png)  
+*Figure 100: Scope Options Summary — Confirming Options 003, 006, and 015 are active under Scope [192.168.10.0] HQ-LAN.*
+
+### Section 4: Client Lease Validation, Dynamic DNS (DDNS) & MAC Reservation
+On **`PC01`**, TCP/IPv4 was switched from static (`192.168.10.20`) to **Obtain an IP address automatically** and **Obtain DNS server address automatically**. Running `ipconfig /all` confirms `PC01` leased `192.168.10.100` from DHCP Server `192.168.10.10` with Gateway `192.168.10.1` and DNS `192.168.10.10`:
+
+![Figure 101: PC01 Live DHCP Lease Verification](./images/image101.png)  
+*Figure 101: Client Lease Verification — PC01 ipconfig /all confirming DHCP Enabled, 192.168.10.100 lease, 8-day expiration, and AD DNS/GW options.*
+
+Inside `dhcpmgmt.msc > Address Leases`, `PC01.lab.local` appears immediately with its MAC address (`00-0C-29-C9-76-8A`), and inside `dnsmgmt.msc > Forward Lookup Zones > lab.local`, Dynamic DNS automatically updated the `PC01` Host (A) record from `192.168.10.20` to `192.168.10.100`:
+
+![Figure 102: Active Address Leases in DHCP Console](./images/image102.png)  
+*Figure 102: Server-Side Lease Audit — PC01.lab.local registered in Address Leases.*
+
+![Figure 103: Dynamic DNS Auto-Update in lab.local Zone](./images/image103.png)  
+*Figure 103: Dynamic DNS Proof — PC01 Host (A) record automatically updated to 192.168.10.100 in DNS Manager.*
+
+Finally, the active lease was converted to a **DHCP Reservation** (`Add to Reservation`), pinning `192.168.10.100` permanently to `PC01`'s MAC address while retaining centralized DHCP option governance:
+
+![Figure 104: PC01 DHCP MAC Reservation](./images/image104.png)  
+*Figure 104: DHCP Reservation — PC01.lab.local pinned to 192.168.10.100 by MAC address.*
+
+### Section 5: Troubleshooting FW-HQ WAN Lease Drops & Outbound NAT Reloads
+During client testing, `PC01` and `DC01` reported `No internet`. Checking the `FW-HQ` console revealed that its WAN interface (`em0`) had lost its VMware NAT DHCPv4 lease (`WAN (wan) -> em0 ->` blank), causing `ping 8.8.8.8` to fail with `No route to host`.
+
+1. Entering the pfSense shell (`Option 8`) and running `dhclient em0` renewed `192.168.23.138/24` from VMware DHCP (`192.168.23.254`), restoring `0.0%` packet loss to `8.8.8.8` from `FW-HQ`.
+2. Because raw shell `dhclient` operates outside pfSense's WebGUI event loop, `FW-HQ` was cleanly rebooted (`Option 5`) followed by `DC01` and `PC01` (`Restart-Computer -Force`) so pfSense reloaded its Outbound NAT rules and Windows cleared cached NCSI *"No internet"* states.
+
+![Figure 105: Renewing FW-HQ WAN DHCP Lease via Shell](./images/image105.png)  
+*Figure 105: WAN Recovery — dhclient em0 binding 192.168.23.138/24 on FW-HQ.*
+
+![Figure 106: FW-HQ External Connectivity Restored](./images/image106.png)  
+*Figure 106: Outbound Reachability Proof — Option 7 ping to 8.8.8.8 returning 0.0% packet loss.*
+
+---
+
+## 12. Chapter 10: Comprehensive Troubleshooting Field Guide & Enterprise Takeaways
 
 ### Section 1: The Unified 4-Layer Diagnostic Methodology
 1. **Layer 1: Socket / Transport:** `Test-NetConnection -Port <X>`, `ping`, `tracert`
@@ -735,6 +814,8 @@ Re-testing `kmensah` on pfSense **Diagnostics > Authentication** confirms immedi
 | **Edge browser URL Allowlist blocks internal pages.** | `URLBlocklist = *` aggressively catches internal browser schemes. | Add `edge://*` and `chrome://*` explicitly to the `URLAllowlist` policy. |
 | **`nps.msc` MMC snap-in freezes on `Expand` progress bar.** | MMC UI stalls querying DCOM/AD when expanding `NPS (Local)`, even though the `IAS` service is healthy. | Kill hung `mmc.exe`, run `netsh nps show np` to inspect policies, export XML via `Export-NpsConfiguration`, update SIDs cleanly, and apply via `Import-NpsConfiguration` + `Restart-Service IAS -Force`. |
 | **New AD user fails RADIUS / MS-CHAP-v2 test despite correct password.** | Account created with `-ChangePasswordAtLogon $true`; RADIUS cannot present a Windows password-change prompt. | Have the user set their password on a domain logon first, or clear the flag for test accounts (`Set-ADUser -Identity <user> -ChangePasswordAtLogon $false`). |
+| **DHCP Post-Install Wizard warns to restart DHCP service for security groups.** | Newly created `DHCP Administrators` and `DHCP Users` AD groups aren't loaded into the running service token until restart. | Open `dhcpmgmt.msc`, right-click `dc.lab.local` > **All Tasks > Restart**, and verify the green checkmark on `IPv4`. |
+| **LAN clients show "No internet" even though `dhclient em0` restored pfSense WAN.** | Running `dhclient` in the raw FreeBSD shell bypasses pfSense's WebGUI reload, leaving Outbound NAT unbound to the new WAN IP (and Windows caches NCSI offline state). | Reboot `FW-HQ` cleanly (`Option 5`) to reload Outbound NAT and filter rules, then reboot/refresh LAN VMs (`Restart-Computer` or `Restart-NetAdapter`). |
 
 ### Section 3: Enterprise Hardening & Architectural Next Steps
 1. **Dedicated Messaging:** Transition from hMailServer to Microsoft 365 / Exchange Online with Entra Connect.

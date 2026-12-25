@@ -2,6 +2,7 @@
 
 [![Windows Server 2025](https://img.shields.io/badge/Windows%20Server-2025%20Std-0078D4?style=flat&logo=windows)](https://www.microsoft.com/evalcenter/evaluate-windows-server-2025)
 [![Active Directory](https://img.shields.io/badge/Active%20Directory-AD%20DS%20%7C%20DNS%20%7C%20GPO-0078D4?style=flat&logo=windows)](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/active-directory-domain-services)
+[![Windows DHCP](https://img.shields.io/badge/DHCP-Windows%20Server%20%7C%20DDNS-0078D4?style=flat&logo=windows)](https://learn.microsoft.com/en-us/windows-server/networking/technologies/dhcp/dhcp-top)
 [![pfSense](https://img.shields.io/badge/Firewall-pfSense%20CE%202.7.2-black?style=flat&logo=pfsense)](https://www.pfsense.org/)
 [![NPS RADIUS](https://img.shields.io/badge/AAA-Windows%20NPS%20%28RADIUS%29-blue?style=flat)](https://learn.microsoft.com/en-us/windows-server/networking/technologies/nps/nps-top)
 [![IPsec IKEv2](https://img.shields.io/badge/VPN-IPsec%20IKEv2%20%28EAP--RADIUS%29-red?style=flat)](https://docs.netgate.com/pfsense/en/latest/vpn/ipsec/index.html)
@@ -46,11 +47,12 @@ A comprehensive, production-validated enterprise systems and network engineering
 +--------------------------+       +--------------------------+       +--------------------------+
 |      DC01.lab.local      |       |      PC01.lab.local      |       |     Branch PC (Win 11)   |
 |   Windows Server 2025    |       |   Windows 11 Enterprise  |       |   IP: 192.168.20.x/24    |
-|   IP: 192.168.10.10/24   |       |   IP: 192.168.10.20/24   |       |   GW: 192.168.20.1       |
+|   IP: 192.168.10.10/24   |       | IP: 192.168.10.100(DHCP) |       |   GW: 192.168.20.1       |
 |                          |       |                          |       +--------------------------+
 | Roles & Services:        |       | Features:                |
 | - Active Directory DS    |       | - Domain Member          |
-| - DNS Zone (lab.local)   |       | - GPO Baseline Enforced  |
+| - DNS Zone (lab.local)   |       | - DHCP Lease + Reserved  |
+| - Windows DHCP & DDNS    |       | - GPO Baseline Enforced  |
 | - NPS (RADIUS AAA)       |       | - Mapped Drives (B:, K:) |
 | - Department File Shares |       | - Restricted Edge Browser|
 | - hMailServer & eM Client|       +--------------------------+
@@ -63,8 +65,8 @@ A comprehensive, production-validated enterprise systems and network engineering
 
 | Host / Node | Role / OS | Subnet / Interface | IP Address | Gateway & DNS Targets |
 | :--- | :--- | :--- | :--- | :--- |
-| **DC01** | Windows Server 2025 Std (AD DS, DNS, NPS) | LAN (HQ Site) | `192.168.10.10/24` | GW: `192.168.10.1` \| DNS: `127.0.0.1` |
-| **PC01** | Windows 11 Enterprise (Domain Joined) | LAN (HQ Site) | `192.168.10.20/24` | GW: `192.168.10.1` \| DNS: `192.168.10.10` |
+| **DC01** | Windows Server 2025 Std (AD DS, DNS, DHCP, NPS) | LAN (HQ Site) | `192.168.10.10/24` | GW: `192.168.10.1` \| DNS: `127.0.0.1` |
+| **PC01** | Windows 11 Enterprise (Domain Joined) | LAN (HQ Site) | `192.168.10.100/24` *(DHCP Reserved)* | GW: `192.168.10.1` \| DNS: `192.168.10.10` |
 | **FW-HQ** | pfSense CE 2.7.2 / FreeBSD 16.0 (Gateway) | em1 (LAN)<br>em0 (WAN) | `192.168.10.1/24`<br>`192.168.23.138/24` | WAN GW: `192.168.23.2`<br>DNS Forwarding Enabled |
 | **FW-Branch** | pfSense CE 2.7.2 / FreeBSD 16.0 (Branch GW) | em1 (LAN)<br>em0 (WAN) | `192.168.20.1/24`<br>`192.168.23.139/24` | WAN GW: `192.168.23.2`<br>DNS Forwarding Enabled |
 | **Branch PC** | Windows 11 Client (Branch Workstation) | LAN (Branch Site) | `192.168.20.x/24` | GW: `192.168.20.1` \| DNS: pfSense / DC01 |
@@ -122,6 +124,11 @@ A comprehensive, production-validated enterprise systems and network engineering
 - **Automated Offboarding (`Disable-LabUser.ps1`):** Strips all non-primary security group memberships (immediately revoking file shares and perimeter VPN), disables the AD account, stamps an offboarding timestamp, and moves the object to `OU=Disabled_Users`.
 - **Verified Instant Perimeter Revocation:** Proven live on `FW-HQ`—offboarding an active user (`kmensah`) via CLI causes pfSense `AD-DC-RADIUS` authentication to fail immediately.
 
+### 8. Centralized Windows Server DHCP, Dynamic DNS & Reservations
+- **Single Authoritative DHCP Authority:** Explicitly disabled `FW-HQ` LAN DHCP (`Services > DHCP Server > LAN`) to eliminate dual-DHCP race conditions, then installed and **AD-authorized** the Windows DHCP Server role on `DC.lab.local`.
+- **HQ-LAN Scope (`192.168.10.100–200/24`):** Reserves `.1–.99` for static infrastructure while pushing Option `003 Router` (`192.168.10.1`), Option `006 DNS Servers` (`192.168.10.10`), and Option `015 DNS Domain Name` (`lab.local`).
+- **Dynamic DNS (DDNS) & Reservations:** Verified live lease acquisition on `PC01` (`192.168.10.100`), automatic DNS Host (A) update in `lab.local` (`192.168.10.20` -> `192.168.10.100`), and MAC-based lease reservation (`00-0C-29-C9-76-8A`).
+
 ---
 
 ## Field Troubleshooting & Engineering Gotchas
@@ -136,23 +143,84 @@ A comprehensive, production-validated enterprise systems and network engineering
 | **Edge browser URL Allowlist blocks internal pages.** | `URLBlocklist = *` blocks internal browser schemes (`edge://*`). | Explicitly append `edge://*` and `chrome://*` to the `URLAllowlist` policy. |
 | **`nps.msc` MMC snap-in freezes on `Expand` progress bar.** | **MMC UI Stall:** The `nps.msc` GUI hangs querying DCOM/AD on Windows Server 2025 while the underlying `IAS` service remains healthy. | Terminate stuck `mmc.exe`, inspect policies via `netsh nps show np`, export config with `Export-NpsConfiguration`, swap group SIDs cleanly in XML, and apply via `Import-NpsConfiguration` + `Restart-Service IAS -Force`. |
 | **Newly scripted AD user fails RADIUS / MS-CHAP-v2 test.** | **Pending Password Change Flag:** Accounts created with `-ChangePasswordAtLogon $true` are rejected by RADIUS because MS-CHAP-v2 cannot present an interactive password-change prompt. | Require an initial domain workstation logon first, or clear the flag for lab service/test accounts (`Set-ADUser -Identity <user> -ChangePasswordAtLogon $false`). |
+| **DHCP Post-Install Wizard warns to restart DHCP service.** | Newly created `DHCP Administrators` and `DHCP Users` security groups do not take effect in the running service token until restart. | Open `dhcpmgmt.msc`, right-click `dc.lab.local` > **All Tasks > Restart**, and confirm the green checkmark on `IPv4`. |
+| **LAN clients show "No internet" after restoring pfSense WAN via shell `dhclient`.** | **Stale Outbound NAT Binding:** `dhclient em0` in the raw FreeBSD shell binds the WAN IP outside pfSense's WebGUI reload loop, leaving Outbound NAT unbound (and Windows caches NCSI offline state). | Reboot `FW-HQ` cleanly (`Option 5`) to reload Outbound NAT and filter rules, then restart/refresh LAN VMs (`Restart-Computer`). |
 
 ---
 
 ## Verification & Testing Gallery
 
-The project includes **93 verified screenshots** capturing every configuration step and diagnostic test:
+The project includes **106 verified screenshots** capturing every build step, packet capture, and security validation. Below are the core visual proofs across perimeter networking, PKI/IPsec, Zero-Trust mesh routing, PowerShell IAM automation, and Windows DHCP/DDNS:
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./images/image22.png" alt="pfSense FW-HQ System Dashboard" /><br/>
+      <sub><b>1. Perimeter Firewall (FW-HQ):</b> pfSense dashboard &amp; AES-NI crypto status</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./images/image60.png" alt="IPsec IKEv2 Phase 1 and Phase 2 Tunnels" /><br/>
+      <sub><b>2. Enterprise IPsec IKEv2 VPN:</b> Phase 1 (EAP-RADIUS) &amp; Phase 2 (ESP AES-256)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./images/image49.png" alt="Internal PKI Server Certificate with IP SAN" /><br/>
+      <sub><b>3. Internal PKI SAN Enforcement:</b> Server Certificate with IP SAN (<code>192.168.23.138</code>)</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./images/image76.png" alt="Tailscale Cross-Subnet RDP Port 3389 Test" /><br/>
+      <sub><b>4. Zero-Trust WireGuard Mesh:</b> External Tailscale client reaching <code>DC01:3389</code></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./images/image85.png" alt="PowerShell Idempotent AD Provisioning" /><br/>
+      <sub><b>5. CLI Identity Provisioning:</b> <code>Sync-ADUsers.ps1</code> building OUs &amp; AGDLP groups</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./images/image88.png" alt="CLI NPS Policy Update via netsh and XML" /><br/>
+      <sub><b>6. CLI NPS Policy Hardening:</b> Scoping <code>VPN-Allow</code> to <code>GG_VPN_Users</code></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./images/image89.png" alt="pfSense RADIUS Authentication Success" /><br/>
+      <sub><b>7. Authorized RADIUS Access:</b> <code>kmensah</code> authenticated via <code>AD-DC-RADIUS</code></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./images/image93.png" alt="Instant Perimeter Revocation after CLI Offboarding" /><br/>
+      <sub><b>8. Instant Offboarding Revocation:</b> <code>kmensah</code> rejected post-<code>Disable-LabUser.ps1</code></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./images/image101.png" alt="PC01 Live Windows DHCP Lease" /><br/>
+      <sub><b>9. Centralized Windows DHCP:</b> <code>PC01</code> leasing <code>192.168.10.100</code> with AD DNS &amp; GW</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./images/image103.png" alt="Dynamic DNS Update in lab.local Zone" /><br/>
+      <sub><b>10. Dynamic DNS (DDNS):</b> <code>PC01</code> Host (A) auto-updated to <code>192.168.10.100</code> in <code>lab.local</code></sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary><b>Browse full 106-screenshot index (<code>images/image1.png</code> – <code>image106.png</code>)</b></summary>
 
 ```
 images/
-|-- image1.png  - image14.png : DC Static IP, AD DNS (A & MX), hMailServer, eM Client, Dual-Homed DNS Fix
-|-- image15.png - image31.png : pfSense FW-HQ & FW-Branch Deployment, Routing, WAN ICMP Rules, Packet Captures
-|-- image32.png - image42.png : Windows Server NPS Installation, AD Registration, RADIUS Client & Policy, Auth Test
-|-- image43.png - image65.png : Internal PKI (Lab-CA), VPN Server Cert with SAN, IPsec Mobile Clients, Phase 1 & 2, Firewall Rules
-|-- image66.png - image79.png : pfSense Tailscale Installation, Subnet Routing, Admin Route Approval, Port 3389 Verification, RDP
-|-- image80.png - image83.png : Windows Client Root CA Certificate Import Wizard & Trust Store Verification
-`-- image84.png - image93.png : CLI Identity Automation (Sync-ADUsers & Disable-LabUser), NPS CLI Hardening & Revocation Proof
+|-- image1.png  - image14.png  : DC Static IP, AD DNS (A & MX), hMailServer, eM Client, Dual-Homed DNS Fix
+|-- image15.png - image31.png  : pfSense FW-HQ & FW-Branch Deployment, Routing, WAN ICMP Rules, Packet Captures
+|-- image32.png - image42.png  : Windows Server NPS Installation, AD Registration, RADIUS Client & Policy, Auth Test
+|-- image43.png - image65.png  : Internal PKI (Lab-CA), VPN Server Cert with SAN, IPsec Mobile Clients, Phase 1 & 2, Firewall Rules
+|-- image66.png - image79.png  : pfSense Tailscale Installation, Subnet Routing, Admin Route Approval, Port 3389 Verification, RDP
+|-- image80.png - image83.png  : Windows Client Root CA Certificate Import Wizard & Trust Store Verification
+|-- image84.png - image93.png  : CLI Identity Automation (Sync-ADUsers & Disable-LabUser), NPS CLI Hardening & Revocation Proof
+`-- image94.png - image106.png : Windows Server DHCP Scope (HQ-LAN), Dynamic DNS, MAC Reservation & WAN NAT Recovery
 ```
+
+</details>
 
 ### Key Verification Commands
 ```powershell
@@ -181,10 +249,10 @@ gpresult /r /scope user
 
 ## Repository Documentation Assets
 
-- **[Active Directory Project.docx](./Active%20Directory%20Project.docx):** The master, publication-grade technical report with all 93 high-resolution screenshots embedded with figure numbers and detailed engineering narratives.
+- **[Active Directory Project.docx](./Active%20Directory%20Project.docx):** The master, publication-grade technical report with all 106 high-resolution screenshots embedded with figure numbers and detailed engineering narratives.
 - **[Active_Directory_Enterprise_Lab_Documentation.md](./Active_Directory_Enterprise_Lab_Documentation.md):** Complete, self-contained Markdown documentation companion.
 - **[scripts/](./scripts/):** PowerShell identity lifecycle automation suite (`Sync-ADUsers.ps1`, `Disable-LabUser.ps1`, `users.csv`).
-- **[images/](./images/):** Directory containing all 93 project screenshot artifacts.
+- **[images/](./images/):** Directory containing all 106 project screenshot artifacts.
 
 ---
 
